@@ -1,10 +1,6 @@
 MIT License
 
-Copyright (c) 2026 ZL.IotHub 官方 Skill
-
-本目录（方法论 / 模板 / 地址速查 / 检查清单）以 MIT 协议开源。
-**例外**：技术内核 `ZL.IotHub`（NuGet 包）为商业闭源产品，不属于本协议范围，
-使用其能力请遵循官方免费版/商业授权条款。
+Copyright (c) 2026 zl-iothub-device-collector contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -23,3 +19,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## 商业内核例外
+
+上述 MIT 许可仅适用于本仓库中的方法论、模板、示例和地址资料。
+ZL.IotEngine、ZL.IotDriver 及其依赖（包括但不限于 ZL.IotAbstraction、ZL.License）
+不属于本许可范围，不随本仓库一同授权。
+
+评估/开发/测试按相关包许可证执行；生产/商业使用需获得相应授权。
+第三方包与开源组件的许可条款以各自 LICENSE 为准。

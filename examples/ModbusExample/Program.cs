@@ -1,141 +1,163 @@
-// =============================================================================
-// ZL.IotHub Modbus 采集示例 —— SKILL（zl-iothub-device-collector）第二个协议示例
-//
-// 本示例按 SKILL 五步编写（使用验证）：
-//   第 1 步 连接：DeviceConfig（Protocol=modbus-tcp + Modbus 专属键 Station/AddressStartWithZero）
-//   第 2 步 标签：地址按 address/modbus.md —— ⚠️ 自研驱动（PlcAddressHelper）支持 COIL/HR/DI 文本前缀；
-//                HSL 客户端路径（HslDriverFactory/ModbusTcpNet）不认文本前缀（两套地址语义，见 address/modbus.md）
-//   第 3 步 读取：MultiDeviceOrchestrator + 地址合并批量读（与 S7 示例同构；Modbus 无字/字节之分需按寄存器连续合并）
-//   第 4 步 消息：PlcNotificationHub.TagChanges（值变更 + 质量码）+ DataCollected（读取完成快照）
-//   第 5 步 清理：StopAsync 优雅停止 + 取消订阅
-//
-// 前置：PlcSimulator.Cli 已启动（modbus 端口 31502）或真实 Modbus 设备可达：
-//   dotnet run --project <sim>/src/PlcSimulator.Cli -- --protocols modbus-tcp \
-//       --ports modbus=31502 --headless --auto-start
-// 运行：dotnet run --project examples/ModbusExample
-//   （--ip/--port/--station 可覆盖；默认 127.0.0.1:31502 station=1 zeroBased）
-//
-// 授权：1 台 < 免费版 10 台上限，无需授权配置（docs/193）。
-// =============================================================================
+// Modbus TCP 采集示例：ZL.IotEngine + ZL.IotDriver 3.1.0。
+// 运行：dotnet run --project examples/ModbusExample/ModbusExample.csproj [--ip 127.0.0.1] [--port 31502] [--station 1]
+// 本示例显式使用 ModbusAddressing=raw：纯数字就是零基 PDU 地址，默认区 HR。
+// TimeoutMs 不在本示例配置：3.1.0 的 modbus-tcp 描述符尚未把该键透传给驱动。
 
-using ZL.IotHub;
-using ZL.IotHub.Core;
-using ZL.IotHub.Models;
-using ZL.IotHub.Notifications;
-using ZL.Tag;
+using ZL.IotAbstraction.Tag;
+using ZL.IotEngine.Models;
+using ZL.IotEngine.Orchestration;
 
-namespace ZL.IotHub.ModbusExample;
+namespace ZL.IotEngine.ModbusExample;
 
 internal static class Program
 {
-    private static readonly object Sync = new();
+    private const string DeviceId = "MODBUS-DEMO";
+    private const string CountTagId = "HR_COUNT";
+    private static int _goodChanges;
+    private static int _countChanges;
 
-    private static async Task Main(string[] args)
+    private static async Task<int> Main(string[] args)
     {
-        // ── 连接参数（命令行可覆盖；默认连本机 PlcSimulator modbus 31502）──
-        var ip = GetArg(args, "--ip", "127.0.0.1");
-        var port = int.TryParse(GetArg(args, "--port", "31502"), out var p) ? p : 31502;
-        var station = byte.TryParse(GetArg(args, "--station", "1"), out var st) ? st : (byte)1;
-        var zeroBased = !args.Contains("--one-based");
-
-        // ── 第 2 步 · 标签表（地址对照 address/modbus.md —— 三栈差异）──
-        // ⚠️ 本示例走「自研 ModbusTcpDriver」：地址 = **纯数字寄存器索引（0-based）**，
-        //    如 "0"/"100"（StandardModbusAddressMapper；ModbusCrossTest 交叉测试全绿实证）。
-        //    ❌ 文本前缀 COIL1/HR100 在通用 Modbus 驱动路径「地址解析失败」（实测）——
-        //       文本前缀仅品牌子类 AddressMapper（汇川/信捷等）支持；
-        //    ❌ HSL 客户端路径（HslDriverFactory）同样不认文本前缀，只认纯数字/富地址（s=;x=;addr）。
-        //    （两套语义详见 address/modbus.md「三栈差异」）
-        var tags = new List<TagItem>
+        try
         {
-            // 线圈区（FC01 读 / FC05 写）：COIL1→寄存器 0、COIL2→寄存器 1
-            new() { Id = "COIL_RUN",   Address = "0",    DataTypeCode = "bool",  TagType = "M" },
-            new() { Id = "COIL_FAULT", Address = "1",    DataTypeCode = "bool",  TagType = "M" },
-            // 保持寄存器区（FC03 读 / FC06 写）：HR100→寄存器 100
-            new() { Id = "HR_COUNT",   Address = "100",  DataTypeCode = "short", TagType = "M" },
-            // ⚠️ 模拟器只对「已初始化/已写入」的寄存器有响应（未预置区读返回异常，该标签不出值）；
-            //    真实 PLC 无此限制 —— 若加新标签（如 101）发现无值，先写一次即可激活。
-        };
+            var ip = GetArg(args, "--ip", "127.0.0.1");
+            var port = int.TryParse(GetArg(args, "--port", "31502"), out var p) ? p : 31502;
+            var station = byte.TryParse(GetArg(args, "--station", "1"), out var st) ? st : (byte)1;
 
-        // ── 第 1 步 · 连接初始化（Protocol 路由自研 ModbusTcpDriver；Station 为 Modbus 专属键）──
-        // AddressStartWithZero：品牌子类（汇川等）专属键，通用 ModbusTcpDriver 直接按 0-based 寄存器索引，保留无害。
-        var cfg = new DeviceConfig();
-        cfg.Add("Protocol", "modbus-tcp");
-        cfg.Add("DeviceId", "DEMO-MODBUS");
-        cfg.Add("DeviceIp", ip);
-        cfg.Add("Port", port);
-        cfg.Add("Station", station);
-        cfg.Add("AddressStartWithZero", zeroBased);
-        cfg.Add("ReadInterval", 500);
-        cfg.Add("Tags", tags);
+            var tags = new List<TagItem>
+            {
+                new() { Id = "COIL_RUN", Address = "0", DataTypeCode = "bool", TagType = "M", AccessMode = AccessMode.ReadOnly },
+                new() { Id = "HR_COUNT", Address = "100", DataTypeCode = "short", TagType = "M", AccessMode = AccessMode.ReadWrite },
+                new() { Id = "HR_TEMP", Address = "102", DataTypeCode = "float", TagType = "M", AccessMode = AccessMode.ReadOnly }
+            };
+            var config = new DeviceConfig();
+            config.SetParam("DeviceId", DeviceId);
+            config.SetParam("DeviceIp", ip);
+            config.SetParam("Port", port);
+            config.SetParam("Station", station);
+            config.SetParam("Protocol", "modbus-tcp");
+            config.SetParam("ModbusAddressing", "raw");
+            config.SetParam("ReadInterval", 500);
+            config.RequireTags = true;
+            config.SetParam("Tags", tags);
 
-        // ── 第 3 步 · 数据读取：编排器 + 地址合并批量读（与 S7 示例同构）──
-        using var orchestrator = new MultiDeviceOrchestrator(new List<DeviceConfig> { cfg });
-        Console.WriteLine($"编排器已创建，设备数: {orchestrator.DeviceCount}");
+            Require(tags.Count > 0 && config.GetParam("Tags") is IEnumerable<TagItem> configuredTags
+                && configuredTags.Count() == tags.Count, "点表归一化失败：TagItem 数量不一致");
+            using var device = IotDevice.Open(config);
+            Require(device.IsConnected, $"连接失败：{device.LastError}");
 
-        var device = DeviceManager.GetDeviceRootById("DEMO-MODBUS")
-                    ?? throw new InvalidOperationException("设备未找到");
-        device.DataCollected += OnDataCollected;   // 「读取完成」快照（值稳定也触发）
+            using var watch = device.Watch(tags.Select(t => t.Id), change =>
+            {
+                if (change.Quality != TagQuality.Good) return;
+                Interlocked.Increment(ref _goodChanges);
+                if (change.TagId == CountTagId && change.Value is short current)
+                    Interlocked.Increment(ref _countChanges);
+                Console.WriteLine($"[变更] {change.TagId}={change.Value} Quality={change.Quality}");
+            });
 
-        // ── 第 4 步 · 消息与质量 ──
-        // 连接状态（诊断用）：Kind=Connection → PingOk/Connected
-        using var connSub = PlcNotificationHub.Instance.Subscribe(evt =>
+            await WaitForTagsAsync(device, tags);
+            var initial = await ReadAsync<short>(device, CountTagId);
+            var target = (short)(initial == 1234 ? 1235 : 1234);
+            var changesBeforeWrite = Volatile.Read(ref _countChanges);
+            var verify = await device.WriteAndVerifyAsync(CountTagId, target);
+            Require(verify.WriteResult.IsSuccess,
+                $"typed 写失败：{verify.WriteResult.Message} (Kind={verify.WriteResult.Kind})");
+            Require(verify.IsSuccess,
+                $"写回不一致：写入={verify.Written}，读回={verify.ReadBack}，原因={FailureReason(verify)}");
+            var readBack = await ReadAsync<short>(device, CountTagId);
+            Require(readBack == target, $"独立读回值不等：期望={target}，实际={readBack}");
+
+            await WaitForCachedValueAsync(device, CountTagId, target);
+            await WaitForCountChangeAsync(changesBeforeWrite);
+            Require(Volatile.Read(ref _goodChanges) > 0, "未观察到任何 Good 的 TagValueChange");
+            Console.WriteLine("[OK] Modbus：连接、点表、类型、质量、事件、typed 写与回读断言全部通过。");
+            return 0;
+        }
+        catch (Exception ex)
         {
-            if (evt.Kind != PlcRealtimeEventKind.Connection) return;
-            Console.WriteLine($"    [连接] Device={evt.DeviceId} PingOk={evt.PingOk} Connected={evt.Connected}");
+            Console.Error.WriteLine($"[FAIL] Modbus 示例：{ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task WaitForTagsAsync(IotDevice device, IEnumerable<TagItem> tags)
+    {
+        // 显式映射，避免把 C# 类型别名当作 System 命名空间类型名。
+        var expected = tags.ToDictionary(t => t.Id, t => t.DataTypeCode switch
+        {
+            "bool" => typeof(bool),
+            "short" => typeof(short),
+            "int" => typeof(int),
+            "float" => typeof(float),
+            "ushort" => typeof(ushort),
+            _ => throw new InvalidOperationException($"示例未登记类型：{t.DataTypeCode}")
         });
-        // 值变更（含质量码）：Good=0xC0 正常 / Uncertain=0x40 陈旧 / Bad 不可信 —— SKILL M4
-        PlcNotificationHub.Instance.TagChanges += OnTagChanged;
-
-        using var cts = new CancellationTokenSource();
-        var startResults = await orchestrator.StartAsync(cts.Token);
-        Console.WriteLine($"启动完成: 成功={startResults.Count(r => r.IsSuccess)}/{startResults.Count}");
-
-        // 采 5 秒观察 DataCollected 快照 + 连接状态
-        Console.WriteLine($"采集 5 秒（周期 500ms）...");
-        await Task.Delay(TimeSpan.FromSeconds(5));
-
-        // ── 第 5 步 · 写值（typed 扩展；address=PLC 地址 "100"=HR100，非标签 Id）──
-        Console.WriteLine("示例：typed 写值 HR_COUNT (寄存器 100) ← 1234（验证 SKILL M5 指引）...");
-        var plc = device.Device ?? throw new InvalidOperationException("驱动未就绪");
-        var writeResult = await plc.WriteAsync("100", (short)1234);
-        Console.WriteLine($"写值结果: IsSuccess={writeResult.IsSuccess}（{(writeResult.IsSuccess ? "ok" : writeResult.Message)}）");
-
-        // 再采 3 秒，观察 HR_COUNT 是否变为 1234（写生效 + 事件联动）
-        await Task.Delay(TimeSpan.FromSeconds(3));
-
-        // 优雅停止 + 资源清理（SKILL M5：先停数据流 → 再释放订阅/连接）
-        await orchestrator.StopAsync(CancellationToken.None);
-        PlcNotificationHub.Instance.TagChanges -= OnTagChanged;
-        device.DataCollected -= OnDataCollected;
-        connSub.Dispose();
-        Console.WriteLine("已停止。Modbus 示例运行完成 ✅");
-    }
-
-    /// <summary>值变更回调（PlcNotificationHub.TagChanges）：打印变化值 + 质量码。</summary>
-    private static void OnTagChanged(List<TagValueChange> changes)
-    {
-        lock (Sync)
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        var missing = new List<string>();
+        while (DateTime.UtcNow < deadline)
         {
-            foreach (var c in changes)
-                Console.WriteLine($"    [变更] {c.TagId} = {c.Value}  Quality={c.Quality}");
+            missing.Clear();
+            foreach (var tag in expected)
+            {
+                if (!device.TryGetCached(tag.Key, out object? value, out var quality, out _))
+                    missing.Add($"{tag.Key} 无缓存");
+                else if (quality != TagQuality.Good)
+                    missing.Add($"{tag.Key} Quality={quality}");
+                else if (value is null || value.GetType() != tag.Value)
+                    missing.Add($"{tag.Key} 类型={value?.GetType().Name ?? "null"}，期望={tag.Value.Name}");
+            }
+            if (missing.Count == 0)
+            {
+                Console.WriteLine("[OK] 点表全部读到，且类型与质量正确。");
+                return;
+            }
+            await Task.Delay(200);
         }
+        throw new InvalidOperationException("等待点表超时：" + string.Join("；", missing));
     }
 
-    /// <summary>DataCollected 快照回调：打印本轮批量读取的所有标签值（类型保真，非裸字节 —— SKILL M4）。</summary>
-    private static void OnDataCollected(PlcCollectRecord record)
+    private static async Task<T> ReadAsync<T>(IotDevice device, string tagId)
     {
-        lock (Sync)
-        {
-            Console.WriteLine($"[{record.Timestamp:HH:mm:ss.fff}] {record.DeviceName} 快照：");
-            foreach (var kv in record.Values.OrderBy(k => k.Key))
-                Console.WriteLine($"    {kv.Key,-10}= {kv.Value}  ({kv.Value?.GetType().Name})");
-        }
+        var result = await device.ReadAsync<T>(tagId);
+        Require(result.IsSuccess, $"读取 {tagId} 失败：{result.Message}");
+        return result.Content;
     }
+
+    // 稳定初值不会触发 TagChanges，因此必须验证写后新值的事件，不能等待首次变化。
+    private static async Task WaitForCountChangeAsync(int changesBeforeWrite)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (Volatile.Read(ref _countChanges) <= changesBeforeWrite && DateTime.UtcNow < deadline)
+            await Task.Delay(100);
+        Require(Volatile.Read(ref _countChanges) > changesBeforeWrite,
+            "写后未观察到 COUNT 的 Good TagValueChange");
+    }
+
+    private static async Task WaitForCachedValueAsync(IotDevice device, string tagId, short expected)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (device.TryGetCached(tagId, out object? value, out var quality, out _)
+                && quality == TagQuality.Good && value is short current && current == expected)
+                return;
+            await Task.Delay(100);
+        }
+        throw new InvalidOperationException($"写后缓存未更新为 {expected}");
+    }
+
+    private static string FailureReason<T>(WriteVerifyResult<T> result) =>
+        result.ReadResult?.IsSuccess == true ? "值不相等" : result.ReadResult?.Message ?? "未知原因";
 
     private static string GetArg(string[] args, string key, string fallback)
     {
         for (var i = 0; i < args.Length - 1; i++)
             if (args[i] == key) return args[i + 1];
         return fallback;
+    }
+
+    private static void Require(bool condition, string reason)
+    {
+        if (!condition) throw new InvalidOperationException(reason);
     }
 }

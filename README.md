@@ -1,51 +1,73 @@
 # zl-iothub-device-collector
 
-用 **ZL.IotHub** 编写"设备采集 C# 程序"的可仿写技能包（Skill）—— 教你怎么**一次写对**：连接、标签地址、批量读取、消息质量、写值，全部有可编译可运行的示例背书。
+用 **ZL.IotEngine + ZL.IotDriver 3.1.0** 编写设备采集 C# 程序的可仿写 Skill。覆盖连接初始化、标签地址、批量读取、消息质量与 typed 写值回读；三个示例都包含失败即非零退出的真实断言。
 
-> 技术内核（ZL.IotHub）以 NuGet 引用（闭源产品）；本目录为**方法论 + 模板 + 地址速查**，开源发布。
+> 本仓库只含方法论、模板和地址资料，不新增产品线。技术内核通过 NuGet 引用，按各自 LICENSE 授权。
 
-## 这是什么
+## 内容
 
 | 文件 | 作用 |
 |------|------|
-| `SKILL.md` | 5 步工作流（连接初始化 → 标签与地址 → 批量读取 → 消息质量 → 写值与清理） |
-| `address/` | **17 协议地址速查**（四维检查法：进制 / 临界值 / 位寻址模式 / 仅字位）——地址错 = 现场灾难，必须先查再写 |
-| `examples/` | 可编译、可运行的采集示例（M1–M5 全流程，模拟器验证过：连接 / 批量读 / 变更事件+质量码 / typed 写值回读）—— `CollectorExamples/`（S7）+ `ModbusExample/`（Modbus）+ `MitsubishiMcExample/`（三菱 MC） |
-| `checklist.md` | 仿写后逐条勾选的验收清单（含高频地址陷阱速查） |
+| `SKILL.md` | 五步工作流与推荐门面用法 |
+| `address/` | 17 类协议地址总表；当前 8/17 核心协议详情 + Beckhoff 附加篇。未列协议不得凭总表直接投产 |
+| `examples/` | S7、Modbus TCP、三菱 MC 三个断言式示例 |
+| `checklist.md` | 编写与验收清单 |
+| `RELEASE.md` | 发布检查与版本记录 |
 
-## 快速开始（一条命令跑通最小采集）
+## 快速开始
 
-前置：.NET 8 SDK；仿真器**必须常驻**（`--headless --stay-alive`，缺 `--stay-alive` 服务 1 秒即退）或真实 PLC 可达。
+前置：.NET 8 SDK；仿真器必须常驻，或真实 PLC 可达。以下命令在仓库根目录执行。
 
 ```bash
-# S7 示例（默认连 127.0.0.1:2002；S7 模拟器先起，如 --protocols siemens-s7 --ports s7=2002 --headless --stay-alive --auto-start）
+dotnet tool install --tool-path "$HOME/.dotnet/tools" PlcSimulator.Cli --version 2.2.15
+"$HOME/.dotnet/tools/plcsim" --headless --stay-alive --auto-start \
+  --protocols siemens-s7,modbus-tcp,melsec-mc --ports s7=2002,modbus=31502,melsec-mc=35000
+```
+
+另开终端运行示例。
+
+```bash
 dotnet run --project examples/CollectorExamples/CollectorExamples.csproj
-
-# Modbus 示例（默认连 127.0.0.1:31502；Modbus 模拟器：--protocols modbus-tcp --ports modbus=31502 --headless --stay-alive --auto-start）
 dotnet run --project examples/ModbusExample/ModbusExample.csproj
-
-# 三菱 MC 示例（默认连 127.0.0.1:35000；MC 模拟器：--protocols mc --ports mc=35000 --headless --stay-alive --auto-start）
 dotnet run --project examples/MitsubishiMcExample/MitsubishiMcExample.csproj
 ```
 
-输出应包含：连接成功、`DataCollected` 快照（每周期标签值，类型保真）、变更事件（含质量码）、typed 写值后读回生效。
+默认连接 `127.0.0.1` 的 S7 2002、Modbus 31502、MC 35000。Modbus/MC 支持 `--ip`、`--port`；Modbus 还支持 `--station`。
 
-## 仿写路径
+每个示例都会断言：连接成功、点表非空、全部代表点读到预期类型且缓存质量为 Good、至少观察到一次 Good 的 TagValueChange、typed 写成功、独立读回值相等、写后缓存更新。任一项失败都会输出原因并非零退出。
 
-1. 读 `SKILL.md`（5 步）；
-2. 写标签表前先查 `address/<协议>.md`（地址四维核对；Modbus 先看「〇、三栈差异」）；
-3. 抄 `examples/` 对应协议示例的结构（引擎批量读 + 事件拿值，不要逐标签轮询）；
-4. 写完逐条过 `checklist.md`。
+## 推荐入口
+
+```csharp
+using ZL.IotAbstraction.Tag;
+using ZL.IotEngine.Orchestration;
+
+var config = new DeviceConfig();
+config.SetParam("Protocol", "siemens-s7");
+config.SetParam("DeviceIp", "127.0.0.1");
+config.SetParam("Port", 2002);
+config.SetParam("TimeoutMs", 5000);
+config.SetParam("ReadInterval", 300);
+config.RequireTags = true;
+config.SetParam("Tags", tags);
+using var device = IotDevice.Open(config);
+var verified = await device.WriteAndVerifyAsync("COUNT", (short)1234);
+```
+
+`DeviceConfig` / `TagItem` 来自 `ZL.IotAbstraction.Tag`；门面来自 `ZL.IotEngine.Orchestration`。驱动由 `ZL.IotDriver` 插件提供，宿主同时引用 Engine 与 Driver。写入点必须显式设置 `AccessMode = AccessMode.ReadWrite`。
+
+## 地址口径
+
+- `address/README.md` 是 **17 类总表**，不是 17 份完整协议手册。
+- 当前详情覆盖 8/17：S7、Modbus、MC、Omron FINS、Fatek、Allen-Bradley、Keyence、GE SRTP；另有 Beckhoff ADS 附加篇。
+- 未列协议必须先查厂商资料、当前驱动实现并完成边界仿真，不得凭总表直接投产。
+- Modbus 3.1.0 已支持 `40001` 一基归一；新代码推荐纯数字零基并显式写 `ModbusAddressing=raw`。`modicon` 为默认值，按五位文档地址解释并归一。详见 `address/modbus.md`。
+- S7/MC 示例的 `TimeoutMs` 会透传到驱动。3.1.0 的 `modbus-tcp` 描述符尚未透传该键，因此 Modbus 示例不配置它，也不把它当作已生效的超时。
 
 ## 授权
 
-- 内核：`ZL.IotHub`（NuGet）——免费版 **≤10 台、协议全开、可读可写、完整编排**（官方免费版额度）；>10 台走正式授权；
-- **禁止**把官方示例中的"演示授权路径"复制进产品代码（授权门禁要求）。
-
-## 溯源说明
-
-文中 `docs/NNN` 为**官方文档溯源标记**（对应 ZL.IotHub 官方文档目录），仅用于查证；本发布物**不包含任何逆向工程出处**。
+评估/开发/测试按许可执行；生产/商业需授权，以 LICENSE 为准。本仓库不以“免费生产”作为使用承诺。
 
 ## 许可
 
-开源发布（许可证待定）；技术内核 `ZL.IotHub` 为商业闭源产品。
+本仓库的方法论、模板、示例和地址资料采用 MIT 许可，商业内核例外见 `LICENSE`。ZL.IotEngine、ZL.IotDriver 及其依赖不因本仓库的 MIT 许可而自动获得授权。

@@ -1,99 +1,84 @@
 ---
 name: zl-iothub-device-collector
-description: 编写 ZL.IotHub 设备采集 C# 程序的可仿写方法论。覆盖：连接初始化、标签表与地址维护（17 协议，防地址灾难）、批量读取与地址合并、消息与质量码、写值与完整程序骨架。供开发者仿写或 AI 辅助生成/审查采集程序。
+description: 用 ZL.IotEngine + ZL.IotDriver 3.1.0 编写设备采集 C# 程序的可仿写方法论。覆盖连接初始化、标签与地址、批量读取、质量与变化事件、typed 写值回读；需要生成或审查 S7、Modbus、三菱 MC 采集程序时使用。
 ---
 
-# ZL.IotHub 设备采集程序编写 Skill
+# ZL.IotEngine + ZL.IotDriver 设备采集 Skill
 
-> 本 Skill 教"怎么写对"一台 PLC 采集程序——花 5 步产出可运行、地址正确、带质量码和事件处理的 C# 程序。
-> 参考范例：官方批量采集示例 FleetS7（demos 目录，注释完备）。
+本 Skill 教如何用 3.1.0 的推荐门面写对一台 PLC 的采集程序：连接、点表、周期采集、质量码、变化事件和写后验证形成闭环。不新增产品线，也不替代厂商协议手册。
 
 ## 何时使用
 
-- 要写"连接一台 PLC 并周期采集标签"的 C# 程序；
-- 要为新协议/新设备配置标签地址；
-- AI 辅助：用户给出"连 XX 协议 / 采集 XX 标签"，按本 Skill 生成或审查代码。
+- 编写“连接一台 PLC 并周期采集标签”的 C# 程序；
+- 为新设备配置点表或审查地址；
+- 生成或检查 S7、Modbus TCP、三菱 MC 的采集与写入代码。
 
 ## 前置
 
-- NuGet：`ZL.IotHub`（免费版 10 台、协议全开，见 docs/193 口径；>10 台走正式授权）；
-- 环境：.NET 8+；目标 PLC 可达（或本地仿真器）；
-- **本地仿真器必须常驻**：`PlcSimulator.Cli --headless --stay-alive --auto-start`——
-  ⚠️ `--headless` 默认"启动即退"，**缺 `--stay-alive` 时服务 1 秒内退出**、采集程序连接全失败（使用验证实测踩坑）。
+- 同时引用 `ZL.IotEngine 3.1.0` 与 `ZL.IotDriver 3.1.0`；
+- `DeviceConfig` / `TagItem` 使用 `ZL.IotAbstraction.Tag`；
+- 门面 `IotDevice` 使用 `ZL.IotEngine.Orchestration`；
+- .NET 8+；目标 PLC 可达，或 `PlcSimulator.Cli 2.2.15` 以 `--headless --stay-alive --auto-start` 常驻；
+- 评估/开发/测试按许可执行，生产/商业需授权，以 LICENSE 为准。
 
-## 工作流（5 步，每步都有"照抄骨架"）
+## 第 1 步：连接与初始化
 
-### 第 1 步 · 连接与初始化（M1）
+- [ ] 用 `DeviceConfig.SetParam` 设置 `DeviceId`、`DeviceIp`、`Port`、`Protocol`；
+- [ ] S7 配置 `Rack` / `Slot`，S7/MC 配置 `TimeoutMs=5000`；Modbus 3.1.0 不透传该键，不配置也不声称生效；
+- [ ] 设置 `ReadInterval`、`RequireTags=true` 和内联 `Tags`；
+- [ ] 用 `using var device = IotDevice.Open(config)` 打开设备；
+- [ ] 断言 `device.IsConnected`；失败时输出 `device.LastError` 并非零退出。
 
-- [ ] 引用 `ZL.IotHub` / `ZL.Tag`；
-- [ ] 定连接常量：`ConnectTimeout` / `ReceiveTimeout` / `ReadInterval` / 合并参数 `MaxGap` / `MaxBlockSize`（参考值：8s / 5s / 300ms / 50 / 220）；
-- [ ] 授权初始化：免费版 10 台内直接可用；**>10 台必须走正式授权——禁止复制官方示例中的演示授权路径进产品代码**（授权门禁要求）。
-- 📎 参考：`examples/CollectorExamples/`（S7，M1+M3 合并示例）、`examples/ModbusExample/`（Modbus）、`examples/MitsubishiMcExample/`（三菱 MC）——均已编译 + 模拟器运行验证；官方示例 FleetS7（连接常量区）。
+参考 `examples/CollectorExamples/Program.cs`、`examples/ModbusExample/Program.cs`、`examples/MitsubishiMcExample/Program.cs`。批量读取的地址合并由引擎自动规划，不手工逐标签轮询。
 
-### 第 2 步 · 标签表与地址维护（M2）—— ⚠️ 地址错 = 现场灾难
+## 第 2 步：标签表与地址
 
-- [ ] **地址格式先对照 `address/` 速查（源于 docs/189，17 协议）验证，禁止凭记忆写**；
-- [ ] 四维检查：**进制**（如 MC X/Y 以 0 开头按 8 进制）/ **临界值**（如 Panasonic R 分界 14400、D 分界 90000）/ **位寻址模式**（字.位 vs 独立位区）/ **仅字访问**（如 S7 的 T/C）；
-- [ ] 新增协议地址 → 先写进 `address/` 速查并标注"以厂商最新文档为准 + 对照源码验证"。
-- 📎 速查：`address/` 目录（17 份，待建）；权威来源：`docs/189`。
+- [ ] 地址先查 `address/`，再查厂商资料和当前驱动实现，禁止凭记忆写；
+- [ ] 四维核对：进制、临界值、位寻址模式、仅字/仅位限制；
+- [ ] `DataTypeCode` 与点表类型一致；
+- [ ] 写入点显式设置 `AccessMode = AccessMode.ReadWrite`，其余保持只读；
+- [ ] 边界地址通过仿真或真实设备读回验证，值正确才算通过。
 
-### 第 3 步 · 数据读取（M3）
+`address/` 是 17 类总表，当前只有 8/17 核心协议详情（S7、Modbus、MC、Omron、Fatek、AB、Keyence、GE）及 Beckhoff 附加篇。未列协议不得凭总表直接投产。
 
-- [ ] **批量读取由采集引擎自动完成**：配置标签表 → 设备（DeviceRoot）周期执行（引擎内部 `BuildPlan` 做地址合并）→ 应用侧订阅 **`device.DataCollected` 事件 / 快照**拿值（demo 实证：FleetS7 用 `DataCollected` 统计批次）；
-- [ ] 地址合并参数开起来（`BatchMonitor.ConfigureBatchRead(MaxGap, MaxBlockSize)`，参考值 50/220）——**不要**手工逐标签 `ReadAsync`（`device.ReadAsync<T>(addr)` 是**单地址**诊断用）；
-- [ ] 多设备/多协议：用 `MultiDeviceOrchestrator`（编排 + 全局连接限流 + 并发启动 + 优雅停止）；
-- [ ] **单驱动极简入口**：`HslDriverFactory.Create(cfg)`（驻 `ZL.IotHub.X` 包，另引 NuGet）可一行创建
-       HSL 统一驱动；⚠️ **地址语义与自研驱动不同**（HSL 客户端不认 COIL/HR 文本前缀，见 address/modbus.md「三栈差异」）——
-       三个 examples 均走自研驱动路径（地址更简单可靠）。
-- 📎 参考：`examples/CollectorExamples/`（S7，DataCollected 模式）、`examples/ModbusExample/`（Modbus，纯数字寄存器地址）、`examples/MitsubishiMcExample/`（MC，符号地址）——均已编译 + 模拟器运行验证。
+## 第 3 步：数据读取与缓存质量
 
-### 第 4 步 · 消息与质量（M4）
+- [ ] 设备打开后由引擎按 `ReadInterval` 自动批量采集；
+- [ ] 用 `device.TryGetCached(tagId, out value, out quality, out timestamp)` 检查缓存；
+- [ ] 断言点表非空、每个代表点有值、CLR 类型与 `DataTypeCode` 一致、`quality == TagQuality.Good`；
+- [ ] 诊断单点时才用 `await device.ReadAsync<T>(tagId)`，并检查 `IsSuccess` / `Message`；
+- [ ] 等待必须有有限超时，失败输出缺失点及实际质量/类型。
 
-- [ ] **质量码**：质量码在**事件层**（`TagValueChange.Quality`：Good/Bad）与 **OPC UA 层**（`IotOpcUaServer.UpdateTagWithQuality`）；读取结果 `DeviceResult<T>` 用 `IsSuccess` 判断（**无质量字段**）——业务侧消费事件先看 `Quality`，不裸信值；
-- [ ] **标签变更事件（两个入口都真实可用，择一）**：
-  - `PlcNotificationHub.Instance.TagChanges += handler`（`List<TagValueChange>` 值变更；S7 示例用此）；
-  - `PlcNotificationHub.Instance.Subscribe(evt => ...)`（事件流：`Kind=Connection` 连接状态 / `Kind=TagChanges` 变更；官方 ModbusUnified 用此，可顺带看连接状态）；
-  - 高频场景：`SubscribeChannel`（Channel+背压管道，防快于慢）；
-- [ ] **断线/重连事件**：状态机（Connected/Degraded/Recovering/Disconnected/…），恢复自动回归，不手工轮询；
-- [ ] 若做 OPC UA 发布：用 `IotOpcUaServer.UpdateTagWithQuality(...)` 带质量推值（复用点见 docs/212 §三）。
-- 📎 骨架：`examples/03_events.cs`（待建）。
+`DeviceResult<T>` 表示操作成败，不含质量字段；质量来自缓存或变化事件。
 
-### 第 5 步 · 写值与完整程序（M5）
+## 第 4 步：变化事件与质量
 
-- [ ] 写值用 **typed 扩展**（`plc.WriteAsync(address, value)`，address=**PLC 地址**、value 为 bool/byte/short/float 等**具体类型**，**禁止裸字节**——类型保真是硬要求；不存在 `WriteBool`/`WriteInt32` 命名方法；**⚠️ DeviceRoot 自身不实现 IPlcDevice，写操作走其 `device.Device` 字段**——examples 验证踩坑（CS1929））；
-- [ ] 位写遵循"读-改-写"（字节是 S7 传输单位，位不是；见 `address/s7.md`）；
-- [ ] 资源清理（Dispose / 取消订阅 / 释放连接）；
-- [ ] 整体过一遍 `checklist.md`（已建，必过）。
-- 📎 骨架：`examples/04_full_program.cs`（待建，最小可运行）。
+- [ ] 用 `device.Watch(tagIds, handler)` 订阅本设备点位变化，并释放返回的 `IDisposable`；
+- [ ] 回调读取 `TagValueChange.Value`、`TagId`、`Quality`；
+- [ ] 业务处理前先检查 `Quality == TagQuality.Good`；
+- [ ] 示例断言至少观察到一次 Good 变化事件，超时非零退出；
+- [ ] 高频场景按宿主需要增加背压，不在回调里做阻塞 IO。
 
-## 陷阱清单（节选，完整见 address/*-traps.md 与 checklist.md）
+## 第 5 步：typed 写值与完整验收
 
-- S7：T/C **仅字访问**（不支持位）；V 区隐含 DB1；SM/AI/AQ 仅 200/300 系列；
-- Modbus：**40001 式解析未实现**（`ModbusAddress.Parse` 只认纯数字/富地址）；`64H` 十六进制后缀；
-   ⚠️ **三栈差异**：自研 `ModbusTcpDriver` = 纯数字寄存器索引（0-based）；HSL 客户端 = 纯数字/富地址（`s=;x=;addr`）；
-   文本前缀（COIL/HR/DI）两条路径**都不可用**（仅品牌子类 AddressMapper 支持）——详见 address/modbus.md；
-- MC：X/Y/DX/DY 以 0 开头按 **8 进制**；S*/C*/T* 子类型白名单（写错抛异常）；
-   ⚠️ **线序小端 + 批量位区缺口**：2.2.12 端序声明错误已在 2.2.13 修正（值错位先升版）；批量引擎不支持 MC 位区标签（M 区不出值，走 ReadBool 直读，docs/213 遗留#3）；
-- Omron：`字*16+bit`；CV 与非 CV 的 DR/AR/TIM/CNT 偏移不同；EM 银行号 16 进制；
-- AB：`N7:0/5` 位访问；ST 字符串头=[MaxLen,ActualLen]；
-- Keyence：R/CR/MR/LR **16 进制位压缩**（`high*16+low`）；
-- Vigor：M/D 临界 9000、C 临界 200（跨临界换 DataCode）；
-- XinJE：X/Y 8 进制。
+- [ ] 写值使用具体类型，如 `(short)1234`，不传裸字节；
+- [ ] 用 `await device.WriteAndVerifyAsync(tagId, value)` 同时检查 `WriteResult.IsSuccess` 与 `IsSuccess`；
+- [ ] 再用 `ReadAsync<T>` 独立读回，断言值相等；
+- [ ] 等待写后缓存达到目标 Good 值，并确认变化事件已观察到；
+- [ ] 所有失败输出原因并返回非零；
+- [ ] 用 `using` 释放门面与订阅，最后通过 `checklist.md`。
 
-## 验收（写完必过）
+## 协议要点
 
-- [ ] `dotnet build` 0 errors；
-- [ ] 每个地址都对照 `address/` 速查核过（快捷键：`grep "地址" address/`）；
-- [ ] 质量码/事件/断线路径有处理（不是只读值）；
-- [ ] 位写路径走"读-改-写"；
-- [ ] >10 台时授权方式合规（正式授权，非 demo 路径）；
-- [ ] 资源清理完整。
+- S7：T/C 仅字访问；V 区隐含 DB1；详见 `address/s7.md`。
+- Modbus：3.1.0 支持 `40001` 一基归一。推荐纯数字零基并显式 `ModbusAddressing=raw`；`modicon` 为默认值。通用驱动不把 `HR100` / `COIL1` 当标准输入。`modbus-tcp` 描述符尚未透传 `TimeoutMs`，不要假装该配置已生效。详见 `address/modbus.md`。
+- MC：X/Y/DX/DY 以 0 开头按八进制；S/C/T 子类型有白名单；3.1.0 示例采用 D 字区，位区批量读取先做专项验证。详见 `address/mc.md`。
+- 其他协议的地址差异见 `address/README.md` 总表；投产前必须补足对应详情与边界验证。
 
-## 资源索引
+## 验收
 
-| 资源 | 位置 | 状态 |
-|------|------|------|
-| 17 协议地址速查 | `address/` | 🟡 README 总表已建；分协议详情待拆（来源 docs/189） |
-| 可仿写模板 | `examples/` | ✅ `CollectorExamples`（S7）+ `ModbusExample`（Modbus）已建并**编译+模拟器运行验证**（写值回读 / 变更事件 / 质量码） |
-| 检查清单 | `checklist.md` | ✅ 已建（0–7 步勾选 + 陷阱速查 + 验证方法） |
-| 方向/复用点说明 | docs/212 | ✅ |
+- [ ] 三个示例构建均为 0 errors / 0 warnings；
+- [ ] 仿真器 smoke 中三个示例全部退出码为 0；
+- [ ] 点表、类型、Good 质量、变化事件、typed 写和回读均有断言；
+- [ ] 不残留旧包、旧门面或内部资料引用；
+- [ ] 授权描述与 LICENSE 一致。

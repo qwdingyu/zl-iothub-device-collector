@@ -1,31 +1,29 @@
-# 发布说明（RELEASE.md）
+# 发布说明
 
-## 发布前检查（必须逐项过）
+## 发布前检查
 
-1. **清雷**（docs/188 §5.3 定义）：全目录无客户名 / 内网 IP / 逆向工程出处表述；
-   `docs/NNN` 编号保留（官方溯源标记，README 已声明）；
-2. **编译**：`dotnet build examples/CollectorExamples/CollectorExamples.csproj -c Debug` → 0 errors / 0 warnings（CI 同款，三示例都要过）；
-3. **运行**（可选，需仿真器）：`dotnet run --project examples/CollectorExamples/CollectorExamples.csproj` → M1–M5 闭环；
-4. **地址核对**：`address/` 每份速查与 17 协议地址格式规范章节一致（新增协议先补速查再发布）。
+1. **静态检查**：无客户名、内网 IP、明文凭据、私有源码路径、内部文档编号或内部会话用语；示例仅使用回环或文档示例地址。
+2. **文件引用**：所有“当前可用”的文件确实存在，不引用未建设的代码骨架。
+3. **构建**：三个示例分别 `dotnet build -c Debug`，均为 0 errors / 0 warnings。
+4. **仿真 smoke**：安装 `PlcSimulator.Cli 2.2.15`，启动 S7 2002、Modbus 31502、MC 35000，三个示例均退出码 0；
+5. **地址口径**：17 类总表与 8/17 核心详情 + Beckhoff 附加篇的边界表述准确；未列协议不得凭总表直接投产。
+6. **授权与许可**：统一为评估/开发/测试按许可，生产/商业需授权，以 LICENSE 为准；README 与 LICENSE 的 MIT + 商业内核例外一致。
+7. **CI 护栏**：actions 固定 commit SHA；旧包、旧命名空间和旧门面静态扫描无命中。
 
-## 发布流程（GitHub）
+## 发布流程
 
-```bash
-git tag v1.0.0              # 版本号随变更语义递增
-git push origin v1.0.0      # 触发 Actions build
-# 确认 build 通过后创建 GitHub Release（附 changelog）
-```
+按仓库维护流程打 tag 并推送，确认 GitHub Actions 的 build 与 simulator smoke 全部通过后创建 Release。发布说明只描述本仓库内容，不把技术内核描述为本仓库开源产品。
 
-## 版本对照（每版包含什么）
+## 版本对照
 
 | 版本 | 内容 |
 |------|------|
-| v1.0.2 | **第三个协议示例（三菱 MC）+ 目录结构调整**：新增 `examples/MitsubishiMcExample/`（编译+模拟器 M1–M5 闭环：连接/批量读/变更事件/typed 写值读回）；`CollectorExamples` 移入子目录（三示例对称，CI 编译三个）；内核升 2.2.13（修复 MC/AB/Beckhoff `EndianConverter` 声明与实现分裂——typed/批量路径端序错乱，docs/213）；`address/mc.md` 补「〇、端序与批量路径」（小端线序 + 批量位区缺口） |
-| v1.0.1 | **Modbus 使用验证迭代**：新增 `examples/ModbusExample`（第二协议示例，编译+模拟器运行验证 M1–M5 闭环）；修 `address/modbus.md`（补「〇、三栈差异」：自研驱动=纯数字寄存器索引 / HSL=纯数字+富地址 / 文本前缀两路径均不可用——官方 ModbusUnified demo 的 `COIL/HR + HslDriverFactory` 组合实测「地址解析失败」）；SKILL/README/checklist 补模拟器 `--stay-alive` 常驻要点 + 事件双入口 + CI 编译双示例 |
-| v1.0.0 | 首个发布：SKILL 5 步方法论 + address 9 协议速查 + examples（S7 全流程验证）+ checklist + MIT 开源门面 + CI |
+| v3.1.0-skill.1 | 迁移到 ZL.IotEngine + ZL.IotDriver 3.1.0；三示例改为 `IotDevice.Open` 并增加真实断言；修正 Modbus 一基归一、MC 当前口径、地址覆盖边界与文档假象；补齐 MIT + 商业内核例外、静态护栏与 simulator smoke |
+| v1.0.2 | 历史版本：增加三菱 MC 示例与目录调整 |
+| v1.0.1 | 历史版本：增加 Modbus 示例与仿真器常驻说明 |
+| v1.0.0 | 首个版本：五步方法论、地址资料、S7 示例与检查清单 |
 
 ## Changelog
 
-- v1.0.2（2026-09-29）：第三个协议示例（三菱 MC）+ 内核 2.2.13 端序修复 + 目录结构调整（见版本对照）。
-- v1.0.1（2026-09-29）：Modbus 使用验证迭代（见版本对照）。
-- v1.0.0（2026-09-29）：首个发布。
+- v3.1.0-skill.1：现有 Skill 仓的 3.1.0 迁移，不新增产品线。
+- v1.0.2 / v1.0.1 / v1.0.0：历史版本记录。

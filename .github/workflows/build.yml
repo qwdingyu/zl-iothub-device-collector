@@ -1,28 +1,137 @@
 name: build
 
-# 独立仓库 CI：编译 examples（用户视角 nuget 引用），确保 SKILL 指引的 API 可编译。
-# 每个协议示例一个独立工程：examples/CollectorExamples/（S7）、examples/ModbusExample/、examples/MitsubishiMcExample/。
-# 运行验证（需模拟器）不在 CI：三个示例均已在本机经 PlcSimulator 验证（M1-M5 闭环）。
-
 on:
   push:
     paths:
       - 'examples/**'
+      - 'address/**'
+      - 'README.md'
+      - 'SKILL.md'
+      - 'checklist.md'
+      - 'RELEASE.md'
+      - 'LICENSE'
       - '.github/workflows/build.yml'
   pull_request:
     paths:
       - 'examples/**'
+      - 'address/**'
+      - 'README.md'
+      - 'SKILL.md'
+      - 'checklist.md'
+      - 'RELEASE.md'
+      - 'LICENSE'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
 
 jobs:
   build-examples:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
         with:
           dotnet-version: '8.0.x'
+      - name: Static API guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden='Include="ZL\.IotHub"|using ZL\.IotHub|using ZL\.Tag|MultiDeviceOrchestrator|DeviceManager|HslDriverFactory'
+          # 阳性对照：同一正则必须能识别人为构造的旧 API。
+          printf '%s\n' 'using ZL.Tag;' | grep -Eq "$forbidden"
+          if grep -RInE --include='*.cs' --include='*.csproj' "$forbidden" examples; then
+            echo '::error::示例仍引用旧包、旧命名空间或旧门面。'
+            exit 1
+          fi
+          for project in CollectorExamples ModbusExample MitsubishiMcExample; do
+            file="examples/${project}/${project}.csproj"
+            grep -q 'Include="ZL.IotEngine" Version="3.1.0"' "$file"
+            grep -q 'Include="ZL.IotDriver" Version="3.1.0"' "$file"
+          done
       - name: Build examples
         run: |
           dotnet build examples/CollectorExamples/CollectorExamples.csproj -c Debug --nologo
           dotnet build examples/ModbusExample/ModbusExample.csproj -c Debug --nologo
           dotnet build examples/MitsubishiMcExample/MitsubishiMcExample.csproj -c Debug --nologo
+
+  simulator-smoke:
+    runs-on: ubuntu-latest
+    needs: build-examples
+    env:
+      SIM_VERSION: '2.2.15'
+      SIM_TOOL_DIR: ${{ runner.temp }}/plcsim-tool
+      ZL_LICENSE_STAMP_DIR: ${{ runner.temp }}/zl-license-stamp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - name: Prepare runner environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ZL.License 在 Linux 采集机器指纹；不可读时修复权限，不伪造机器标识。
+          if [ -e /sys/class/dmi/id/product_uuid ] && [ ! -r /sys/class/dmi/id/product_uuid ]; then
+            sudo chmod a+r /sys/class/dmi/id/product_uuid
+          fi
+          if [ -e /sys/class/dmi/id/product_uuid ] && [ ! -r /sys/class/dmi/id/product_uuid ]; then
+            echo '::error::product_uuid 仍不可读，无法采集许可证机器指纹。'
+            exit 1
+          fi
+          if [ ! -s /etc/machine-id ]; then
+            echo '::error::/etc/machine-id 不存在或为空，无法采集许可证机器指纹。'
+            exit 1
+          fi
+          if [ -n "$(tr -d '[:space:]' < /etc/machine-id)" ] && [ "$(tr -d '[:space:]' < /etc/machine-id)" != "uninitialized" ]; then
+            echo '[OK] Linux machine-id 可读且非空。'
+          else
+            echo '::error::/etc/machine-id 内容无效。'
+            exit 1
+          fi
+          mkdir -p "$ZL_LICENSE_STAMP_DIR" "$HOME/.config/zl.license"
+      - name: Build examples
+        run: |
+          dotnet build examples/CollectorExamples/CollectorExamples.csproj -c Debug --nologo
+          dotnet build examples/ModbusExample/ModbusExample.csproj -c Debug --nologo
+          dotnet build examples/MitsubishiMcExample/MitsubishiMcExample.csproj -c Debug --nologo
+      - name: Install PlcSimulator.Cli
+        run: |
+          dotnet tool install --tool-path "$SIM_TOOL_DIR" PlcSimulator.Cli --version "$SIM_VERSION"
+          test -x "$SIM_TOOL_DIR/plcsim"
+      - name: Run simulator smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/plcsim.log"
+          "$SIM_TOOL_DIR/plcsim" --headless --stay-alive --auto-start \
+            --protocols siemens-s7,modbus-tcp,melsec-mc \
+            --ports s7=2002,modbus=31502,melsec-mc=35000 >"$log" 2>&1 &
+          sim_pid=$!
+          cleanup() {
+            kill "$sim_pid" 2>/dev/null || true
+            wait "$sim_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if grep -q 'HEADLESS_READY' "$log"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$sim_pid" 2>/dev/null; then
+              echo '::error::仿真器提前退出。'
+              cat "$log"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo '::error::仿真器 60 秒内未就绪。'
+            cat "$log"
+            exit 1
+          fi
+          sleep 2
+          timeout 60s dotnet run --project examples/CollectorExamples/CollectorExamples.csproj --no-build
+          timeout 60s dotnet run --project examples/ModbusExample/ModbusExample.csproj --no-build
+          timeout 60s dotnet run --project examples/MitsubishiMcExample/MitsubishiMcExample.csproj --no-build

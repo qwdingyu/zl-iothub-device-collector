@@ -1,129 +1,159 @@
-// =============================================================================
-// ZL.IotHub 三菱 MC 采集示例 —— SKILL（zl-iothub-device-collector）第三个协议示例
-//
-// 本示例按 SKILL 五步编写（使用验证）：
-//   第 1 步 连接：DeviceConfig（Protocol=melsec-mc 路由自研 MitsubishiMcDriver；Version 可覆盖机型）
-//   第 2 步 标签：地址按 address/mc.md —— MC 地址天然符号化（D100/M100/X0…），
-//                ⚠️ 位区/字区区分：M/X/Y/L/B/S/F/V 是位区；D/R/ZR/W/SW 是字区
-//   第 3 步 读取：MultiDeviceOrchestrator + 地址合并批量读（与 S7/Modbus 示例同构）
-//   第 4 步 消息：PlcNotificationHub.TagChanges（值变更 + 质量码）+ DataCollected（读取完成快照）
-//   第 5 步 清理：StopAsync 优雅停止 + 取消订阅
-//
-// 前置：PlcSimulator.Cli 已启动（MC 端口 35000）或真实三菱 PLC 可达：
-//   dotnet run --project <sim>/src/PlcSimulator.Cli -- --protocols mc \
-//       --ports mc=35000 --headless --stay-alive --auto-start
-// 运行：dotnet run --project examples/MitsubishiMcExample
-//   （--ip/--port 可覆盖；默认 127.0.0.1:35000）
-//
-// 授权：1 台 < 免费版 10 台上限，无需授权配置（docs/193）。
-// =============================================================================
+// 三菱 MC 采集示例：ZL.IotEngine + ZL.IotDriver 3.1.0。
+// 运行：dotnet run --project examples/MitsubishiMcExample/MitsubishiMcExample.csproj [--ip 127.0.0.1] [--port 35000]
+// 使用 D 字区代表点，避免把位区标签直接放进批量采集计划。
 
-using ZL.IotHub;
-using ZL.IotHub.Core;
-using ZL.IotHub.Models;
-using ZL.IotHub.Notifications;
-using ZL.Tag;
+using ZL.IotAbstraction.Tag;
+using ZL.IotEngine.Models;
+using ZL.IotEngine.Orchestration;
 
-namespace ZL.IotHub.MitsubishiMcExample;
+namespace ZL.IotEngine.MitsubishiMcExample;
 
 internal static class Program
 {
-    private static readonly object Sync = new();
+    private const string DeviceId = "MC-DEMO";
+    private const string CountTagId = "D_COUNT";
+    private static int _goodChanges;
+    private static int _countChanges;
 
-    private static async Task Main(string[] args)
+    private static async Task<int> Main(string[] args)
     {
-        // ── 连接参数（命令行可覆盖；默认连本机 PlcSimulator MC 35000）──
-        var ip = GetArg(args, "--ip", "127.0.0.1");
-        var port = int.TryParse(GetArg(args, "--port", "35000"), out var p) ? p : 35000;
-
-        // ── 第 2 步 · 标签表（地址对照 address/mc.md）──
-        // ⚠️ 位区（M/X/Y/L/B/S/F/V…）按位寻址；字区（D/R/ZR/W/SW…）按字寻址。
-        // ⚠️ 批量位区已知缺口（docs/213 遗留#3）：采集引擎按"字块"读位区，MC 位区
-        //    标签批量不出值（M96/M97 实测）→ 位区请走驱动直读 ReadBool；批量用 D 等字区。
-        // ⚠️ X/Y/DX/DY 以 0 开头按 8 进制（X010=8 ≠ X10=16）；B/W 区是 16 进制。
-        var tags = new List<TagItem>
+        try
         {
-            new() { Id = "D_COUNT",  Address = "D100",  DataTypeCode = "short", TagType = "M" },   // 数据寄存器（字）
-            new() { Id = "D_TEMP",   Address = "D102",  DataTypeCode = "short", TagType = "M" },   // 数据寄存器（字）
-        };
+            var ip = GetArg(args, "--ip", "127.0.0.1");
+            var port = int.TryParse(GetArg(args, "--port", "35000"), out var p) ? p : 35000;
 
-        // ── 第 1 步 · 连接初始化（Protocol 路由自研 MitsubishiMcDriver；Version 默认 Qna_3E）──
-        var cfg = new DeviceConfig();
-        cfg.Add("Protocol", "melsec-mc");
-        cfg.Add("DeviceId", "DEMO-MC");
-        cfg.Add("DeviceIp", ip);
-        cfg.Add("Port", port);
-        cfg.Add("ReadInterval", 500);
-        cfg.Add("Tags", tags);
+            var tags = new List<TagItem>
+            {
+                new() { Id = "D_COUNT", Address = "D100", DataTypeCode = "short", TagType = "M", AccessMode = AccessMode.ReadWrite },
+                new() { Id = "D_TEMP", Address = "D102", DataTypeCode = "int", TagType = "M", AccessMode = AccessMode.ReadOnly }
+            };
+            var config = new DeviceConfig();
+            config.SetParam("DeviceId", DeviceId);
+            config.SetParam("DeviceIp", ip);
+            config.SetParam("Port", port);
+            config.SetParam("Protocol", "melsec-mc");
+            config.SetParam("ReadInterval", 500);
+            config.SetParam("TimeoutMs", 5000);
+            config.RequireTags = true;
+            config.SetParam("Tags", tags);
 
-        // ── 第 3 步 · 数据读取：编排器 + 地址合并批量读（与 S7/Modbus 示例同构）──
-        using var orchestrator = new MultiDeviceOrchestrator(new List<DeviceConfig> { cfg });
-        Console.WriteLine($"编排器已创建，设备数: {orchestrator.DeviceCount}");
+            Require(tags.Count > 0 && config.GetParam("Tags") is IEnumerable<TagItem> configuredTags
+                && configuredTags.Count() == tags.Count, "点表归一化失败：TagItem 数量不一致");
+            using var device = IotDevice.Open(config);
+            Require(device.IsConnected, $"连接失败：{device.LastError}");
 
-        var device = DeviceManager.GetDeviceRootById("DEMO-MC")
-                    ?? throw new InvalidOperationException("设备未找到");
-        device.DataCollected += OnDataCollected;   // 「读取完成」快照（值稳定也触发）
+            using var watch = device.Watch(tags.Select(t => t.Id), change =>
+            {
+                if (change.Quality != TagQuality.Good) return;
+                Interlocked.Increment(ref _goodChanges);
+                if (change.TagId == CountTagId && change.Value is short current)
+                    Interlocked.Increment(ref _countChanges);
+                Console.WriteLine($"[变更] {change.TagId}={change.Value} Quality={change.Quality}");
+            });
 
-        // ── 第 4 步 · 消息与质量 ──
-        // 连接状态（诊断用）：Kind=Connection → PingOk/Connected
-        using var connSub = PlcNotificationHub.Instance.Subscribe(evt =>
+            await WaitForTagsAsync(device, tags);
+            var initial = await ReadAsync<short>(device, CountTagId);
+            var target = (short)(initial == 1234 ? 1235 : 1234);
+            var changesBeforeWrite = Volatile.Read(ref _countChanges);
+            var verify = await device.WriteAndVerifyAsync(CountTagId, target);
+            Require(verify.WriteResult.IsSuccess,
+                $"typed 写失败：{verify.WriteResult.Message} (Kind={verify.WriteResult.Kind})");
+            Require(verify.IsSuccess,
+                $"写回不一致：写入={verify.Written}，读回={verify.ReadBack}，原因={FailureReason(verify)}");
+            var readBack = await ReadAsync<short>(device, CountTagId);
+            Require(readBack == target, $"独立读回值不等：期望={target}，实际={readBack}");
+
+            await WaitForCachedValueAsync(device, CountTagId, target);
+            await WaitForCountChangeAsync(changesBeforeWrite);
+            Require(Volatile.Read(ref _goodChanges) > 0, "未观察到任何 Good 的 TagValueChange");
+            Console.WriteLine("[OK] MC：连接、点表、类型、质量、事件、typed 写与回读断言全部通过。");
+            return 0;
+        }
+        catch (Exception ex)
         {
-            if (evt.Kind != PlcRealtimeEventKind.Connection) return;
-            Console.WriteLine($"    [连接] Device={evt.DeviceId} PingOk={evt.PingOk} Connected={evt.Connected}");
+            Console.Error.WriteLine($"[FAIL] MC 示例：{ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task WaitForTagsAsync(IotDevice device, IEnumerable<TagItem> tags)
+    {
+        // 显式映射，避免把 C# 类型别名当作 System 命名空间类型名。
+        var expected = tags.ToDictionary(t => t.Id, t => t.DataTypeCode switch
+        {
+            "bool" => typeof(bool),
+            "short" => typeof(short),
+            "int" => typeof(int),
+            "float" => typeof(float),
+            "ushort" => typeof(ushort),
+            _ => throw new InvalidOperationException($"示例未登记类型：{t.DataTypeCode}")
         });
-        // 值变更（含质量码）：Good=0xC0 正常 / Uncertain=0x40 陈旧 / Bad 不可信 —— SKILL M4
-        PlcNotificationHub.Instance.TagChanges += OnTagChanged;
-
-        using var cts = new CancellationTokenSource();
-        var startResults = await orchestrator.StartAsync(cts.Token);
-        Console.WriteLine($"启动完成: 成功={startResults.Count(r => r.IsSuccess)}/{startResults.Count}");
-
-        // 采 5 秒观察 DataCollected 快照 + 连接状态
-        Console.WriteLine($"采集 5 秒（周期 500ms）...");
-        await Task.Delay(TimeSpan.FromSeconds(5));
-
-        // ── 第 5 步 · 写值（typed 扩展；address=PLC 地址 "D100"，非标签 Id）──
-        Console.WriteLine("示例：typed 写值 D_COUNT (D100) ← 1234（验证 SKILL M5 指引）...");
-        var plc = device.Device ?? throw new InvalidOperationException("驱动未就绪");
-        var writeResult = await plc.WriteAsync("D100", (short)1234);
-        Console.WriteLine($"写值结果: IsSuccess={writeResult.IsSuccess}（{(writeResult.IsSuccess ? "ok" : writeResult.Message)}）");
-
-        // 再采 3 秒，观察 D_COUNT 是否变为 1234（写生效 + 事件联动）
-        await Task.Delay(TimeSpan.FromSeconds(3));
-
-        // 优雅停止 + 资源清理（SKILL M5：先停数据流 → 再释放订阅/连接）
-        await orchestrator.StopAsync(CancellationToken.None);
-        PlcNotificationHub.Instance.TagChanges -= OnTagChanged;
-        device.DataCollected -= OnDataCollected;
-        connSub.Dispose();
-        Console.WriteLine("已停止。Mitsubishi MC 示例运行完成 ✅");
-    }
-
-    /// <summary>值变更回调（PlcNotificationHub.TagChanges）：打印变化值 + 质量码。</summary>
-    private static void OnTagChanged(List<TagValueChange> changes)
-    {
-        lock (Sync)
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        var missing = new List<string>();
+        while (DateTime.UtcNow < deadline)
         {
-            foreach (var c in changes)
-                Console.WriteLine($"    [变更] {c.TagId} = {c.Value}  Quality={c.Quality}");
+            missing.Clear();
+            foreach (var tag in expected)
+            {
+                if (!device.TryGetCached(tag.Key, out object? value, out var quality, out _))
+                    missing.Add($"{tag.Key} 无缓存");
+                else if (quality != TagQuality.Good)
+                    missing.Add($"{tag.Key} Quality={quality}");
+                else if (value is null || value.GetType() != tag.Value)
+                    missing.Add($"{tag.Key} 类型={value?.GetType().Name ?? "null"}，期望={tag.Value.Name}");
+            }
+            if (missing.Count == 0)
+            {
+                Console.WriteLine("[OK] 点表全部读到，且类型与质量正确。");
+                return;
+            }
+            await Task.Delay(200);
         }
+        throw new InvalidOperationException("等待点表超时：" + string.Join("；", missing));
     }
 
-    /// <summary>DataCollected 快照回调：打印本轮批量读取的所有标签值（类型保真，非裸字节 —— SKILL M4）。</summary>
-    private static void OnDataCollected(PlcCollectRecord record)
+    private static async Task<T> ReadAsync<T>(IotDevice device, string tagId)
     {
-        lock (Sync)
-        {
-            Console.WriteLine($"[{record.Timestamp:HH:mm:ss.fff}] {record.DeviceName} 快照：");
-            foreach (var kv in record.Values.OrderBy(k => k.Key))
-                Console.WriteLine($"    {kv.Key,-8}= {kv.Value}  ({kv.Value?.GetType().Name})");
-        }
+        var result = await device.ReadAsync<T>(tagId);
+        Require(result.IsSuccess, $"读取 {tagId} 失败：{result.Message}");
+        return result.Content;
     }
+
+    // 稳定初值不会触发 TagChanges，因此必须验证写后新值的事件，不能等待首次变化。
+    private static async Task WaitForCountChangeAsync(int changesBeforeWrite)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (Volatile.Read(ref _countChanges) <= changesBeforeWrite && DateTime.UtcNow < deadline)
+            await Task.Delay(100);
+        Require(Volatile.Read(ref _countChanges) > changesBeforeWrite,
+            "写后未观察到 COUNT 的 Good TagValueChange");
+    }
+
+    private static async Task WaitForCachedValueAsync(IotDevice device, string tagId, short expected)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (device.TryGetCached(tagId, out object? value, out var quality, out _)
+                && quality == TagQuality.Good && value is short current && current == expected)
+                return;
+            await Task.Delay(100);
+        }
+        throw new InvalidOperationException($"写后缓存未更新为 {expected}");
+    }
+
+    private static string FailureReason<T>(WriteVerifyResult<T> result) =>
+        result.ReadResult?.IsSuccess == true ? "值不相等" : result.ReadResult?.Message ?? "未知原因";
 
     private static string GetArg(string[] args, string key, string fallback)
     {
         for (var i = 0; i < args.Length - 1; i++)
             if (args[i] == key) return args[i + 1];
         return fallback;
+    }
+
+    private static void Require(bool condition, string reason)
+    {
+        if (!condition) throw new InvalidOperationException(reason);
     }
 }

@@ -61,8 +61,6 @@ jobs:
     needs: build-examples
     env:
       SIM_VERSION: '2.2.15'
-      SIM_TOOL_DIR: ${{ runner.temp }}/plcsim-tool
-      ZL_LICENSE_STAMP_DIR: ${{ runner.temp }}/zl-license-stamp
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
@@ -90,7 +88,7 @@ jobs:
             echo '::error::/etc/machine-id 内容无效。'
             exit 1
           fi
-          mkdir -p "$ZL_LICENSE_STAMP_DIR" "$HOME/.config/zl.license"
+          mkdir -p "$RUNNER_TEMP/zl-license-stamp" "$HOME/.config/zl.license"
       - name: Build examples
         run: |
           dotnet build examples/CollectorExamples/CollectorExamples.csproj -c Debug --nologo
@@ -98,12 +96,14 @@ jobs:
           dotnet build examples/MitsubishiMcExample/MitsubishiMcExample.csproj -c Debug --nologo
       - name: Install PlcSimulator.Cli
         run: |
-          dotnet tool install --tool-path "$SIM_TOOL_DIR" PlcSimulator.Cli --version "$SIM_VERSION"
-          test -x "$SIM_TOOL_DIR/plcsim"
+          dotnet tool install --tool-path "$RUNNER_TEMP/plcsim-tool" PlcSimulator.Cli --version "$SIM_VERSION"
+          test -x "$RUNNER_TEMP/plcsim-tool/plcsim"
       - name: Run simulator smoke
         shell: bash
         run: |
           set -euo pipefail
+          SIM_TOOL_DIR="$RUNNER_TEMP/plcsim-tool"
+          export ZL_LICENSE_STAMP_DIR="$RUNNER_TEMP/zl-license-stamp"
           log="$RUNNER_TEMP/plcsim.log"
           "$SIM_TOOL_DIR/plcsim" --headless --stay-alive --auto-start \
             --protocols siemens-s7,modbus-tcp,melsec-mc \
